@@ -544,8 +544,10 @@ export default function VistaSupervisor({ usuario, enLinea, onSyncRequest, realt
   // Bitácora unificada (reportes + cierres de órdenes de mecánicos)
   const bitacoraUnificada = useMemo(() => {
     const itemsReportes = reportes.map((r) => ({
-      id: `rep-${r.id}`,
-      rawId: r.id,
+      id: `rep-${r.id ?? ''}`,
+      rawId: r.id ?? null,
+      created_at: r.created_at ?? null,
+      fecha_creacion_local: r.fecha_creacion_local ?? null,
       origen: 'reporte',
       fecha: r.created_at || r.fecha_creacion_local || new Date().toISOString(),
       equipo: r.codigo_equipo,
@@ -674,12 +676,63 @@ export default function VistaSupervisor({ usuario, enLinea, onSyncRequest, realt
   const marcarItemRevisado = async (item) => {
     const supervisorResponsable = obtenerNombreSupervisor()
     const ahora = new Date().toISOString()
-    const idReal = String(item.rawId ?? item.id ?? '')
-      .replace(/^(rep-|ord-|rep_|ord_|cierre-)/, '')
-      .trim()
+    const tablaPrincipal = item.origen === 'orden_cerrada'
+      ? 'ordenes_mantenimiento'
+      : 'reportes_intervenciones'
+    const tablaAlterna = tablaPrincipal === 'ordenes_mantenimiento'
+      ? 'reportes_intervenciones'
+      : 'ordenes_mantenimiento'
 
-    if (!idReal || /^(local|temp)/i.test(idReal)) {
-      alert('Este registro aún está pendiente de sincronización local y no tiene ID en la nube.')
+    const limpiarId = (valor) => {
+      if (valor === null || valor === undefined) return ''
+      const limpio = String(valor)
+        .replace(/^(rep-|ord-|rep_|ord_|cierre-)/, '')
+        .trim()
+      return limpio === 'undefined' || limpio === 'null' ? '' : limpio
+    }
+
+    const esIdValido = (id) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ||
+      /^\d+$/.test(id)
+
+    let idReal = limpiarId(item.rawId) || limpiarId(item.id) || limpiarId(item.raw?.id)
+    let errorRecuperacion = null
+
+    if (!esIdValido(idReal) && supabase) {
+      const equipo = String(item.codigo_equipo || item.equipo || '').split('—')[0].trim()
+      const fechaRaw = item.created_at || item.fecha_creacion_local || item.fechaRaw || item.fecha
+      const targetMs = fechaRaw ? new Date(fechaRaw).getTime() : NaN
+
+      if (equipo && !Number.isNaN(targetMs)) {
+        try {
+          const { data: candidatos, error } = await supabase
+            .from(tablaPrincipal)
+            .select('id, created_at, fecha_creacion_local')
+            .eq('codigo_equipo', equipo)
+            .order('created_at', { ascending: false })
+            .limit(50)
+
+          errorRecuperacion = error
+          const coincidencias = (candidatos || []).filter((row) => {
+            const ms = new Date(row.created_at || row.fecha_creacion_local).getTime()
+            return !Number.isNaN(ms) && Math.abs(ms - targetMs) < 2000
+          })
+
+          if (coincidencias.length === 1 && coincidencias[0].id) {
+            idReal = String(coincidencias[0].id)
+          }
+        } catch (error) {
+          errorRecuperacion = error
+        }
+      }
+    }
+
+    if (!esIdValido(idReal)) {
+      console.error('Registro sin ID válido en bitácora:', {
+        item,
+        errorRecuperacion
+      })
+      alert('Este reporte no cargó su ID desde Supabase. Presiona F12 -> Console para ver el objeto exacto.')
       return
     }
     if (!supabase) {
@@ -687,12 +740,6 @@ export default function VistaSupervisor({ usuario, enLinea, onSyncRequest, realt
       return
     }
 
-    const tablaPrincipal = item.origen === 'orden_cerrada'
-      ? 'ordenes_mantenimiento'
-      : 'reportes_intervenciones'
-    const tablaAlterna = tablaPrincipal === 'ordenes_mantenimiento'
-      ? 'reportes_intervenciones'
-      : 'ordenes_mantenimiento'
     const payload = {
       revisado: true,
       revisado_por: supervisorResponsable,
