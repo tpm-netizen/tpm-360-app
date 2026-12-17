@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -307,6 +307,8 @@ function HorasOperativasCard({ eventos = [] }) {
 }
 
 export default function VistaSupervisor({ usuario, enLinea, onSyncRequest, realtimeRevision }) {
+  const cargandoRef = useRef(false)
+  const debounceRef = useRef(null)
   const [pestanaActiva, setPestanaActiva] = useState('andon')
   const [equipos, setEquipos] = useState(EQUIPOS_BASE)
   const [reportes, setReportes] = useState([])
@@ -354,15 +356,15 @@ export default function VistaSupervisor({ usuario, enLinea, onSyncRequest, realt
     setTimeout(() => setMensajeToast(null), 4000)
   }
 
-  const cargarDatosPlanta = async () => {
-    setCargando(true)
+  const cargarDatosPlanta = async (silenciosa = false) => {
+    if (!silenciosa) setCargando(true)
     try {
       // 1. Cargar desde cache local primero para respuesta instantánea
       const eqLocal = await dbLocal.equipos.toArray()
       if (eqLocal?.length) setEquipos(eqLocal)
 
       // 2. Si hay conexión, sincronizar desde Supabase
-      if (enLinea && supabase) {
+      if (navigator.onLine && supabase) {
         const [resEq, resRep, resOrd] = await Promise.all([
           supabase.from('equipos').select('*').order('codigo_equipo'),
           supabase.from('reportes_intervenciones').select('*').order('created_at', { ascending: false }).limit(100),
@@ -380,13 +382,69 @@ export default function VistaSupervisor({ usuario, enLinea, onSyncRequest, realt
     } catch (err) {
       console.error('Error cargando datos de supervisión:', err)
     } finally {
-      setCargando(false)
+      if (!silenciosa) setCargando(false)
     }
   }
 
   useEffect(() => {
     cargarDatosPlanta()
   }, [enLinea, realtimeRevision])
+
+  const recargarEnSegundoPlano = async () => {
+    if (cargandoRef.current || !navigator.onLine) return
+    cargandoRef.current = true
+    try {
+      await cargarDatosPlanta(true)
+    } finally {
+      cargandoRef.current = false
+    }
+  }
+
+  useEffect(() => {
+    const programarRecarga = () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current)
+      debounceRef.current = setTimeout(() => {
+        void recargarEnSegundoPlano()
+      }, 400)
+    }
+
+    const canal = supabase
+      ? supabase
+          .channel('andon-bitacora-vivo')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'equipos' }, programarRecarga)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'reportes_intervenciones' }, programarRecarga)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'ordenes_mantenimiento' }, programarRecarga)
+          .subscribe((status, error) => {
+            if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+              console.error('Error en el canal Andon y bitácora:', error || status)
+            }
+          })
+      : null
+
+    const intervalo = setInterval(() => {
+      if (!document.hidden && navigator.onLine) {
+        void recargarEnSegundoPlano()
+      }
+    }, 5000)
+
+    const alVolver = () => {
+      if (!document.hidden && navigator.onLine) {
+        void recargarEnSegundoPlano()
+      }
+    }
+    document.addEventListener('visibilitychange', alVolver)
+    window.addEventListener('focus', alVolver)
+    window.addEventListener('online', alVolver)
+
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current)
+      clearInterval(intervalo)
+      document.removeEventListener('visibilitychange', alVolver)
+      window.removeEventListener('focus', alVolver)
+      window.removeEventListener('online', alVolver)
+      if (canal) void supabase.removeChannel(canal)
+    }
+  }, [])
 
   // Cálculo de KPIs ejecutivos en tiempo real
   const kpis = useMemo(() => {
@@ -616,43 +674,77 @@ export default function VistaSupervisor({ usuario, enLinea, onSyncRequest, realt
   const marcarItemRevisado = async (item) => {
     const supervisorResponsable = obtenerNombreSupervisor()
     const ahora = new Date().toISOString()
-    const tabla = item.origen === 'orden_cerrada'
+    const idReal = String(item.rawId ?? item.id ?? '')
+      .replace(/^(rep-|ord-|rep_|ord_|cierre-)/, '')
+      .trim()
+
+    if (!idReal || /^(local|temp)/i.test(idReal)) {
+      alert('Este registro aún está pendiente de sincronización local y no tiene ID en la nube.')
+      return
+    }
+    if (!supabase) {
+      alert('No se pudo guardar la firma de revisión: el cliente de Supabase no está disponible.')
+      return
+    }
+
+    const tablaPrincipal = item.origen === 'orden_cerrada'
       ? 'ordenes_mantenimiento'
       : 'reportes_intervenciones'
-    const idReal = item.rawId ?? String(item.id).replace(/^(rep-|ord-)/, '')
+    const tablaAlterna = tablaPrincipal === 'ordenes_mantenimiento'
+      ? 'reportes_intervenciones'
+      : 'ordenes_mantenimiento'
+    const payload = {
+      revisado: true,
+      revisado_por: supervisorResponsable,
+      fecha_revision: ahora
+    }
 
-    if (enLinea && supabase) {
-      const { error } = await supabase
+    const intentarActualizar = async (tabla) => {
+      const { data, error } = await supabase
         .from(tabla)
-        .update({
-          revisado: true,
-          revisado_por: supervisorResponsable,
-          fecha_revision: ahora
-        })
+        .update(payload)
         .eq('id', idReal)
+        .select('id, revisado, revisado_por, fecha_revision')
 
-      if (error) {
-        console.error('Error al registrar revisión:', error)
-        mostrarAviso('No se pudo guardar la firma de revisión en la nube.', 'error')
-        return
+      if (error) return { ok: false, error, filas: 0 }
+      const filas = Array.isArray(data) ? data.length : 0
+      return { ok: filas === 1, error: null, filas }
+    }
+
+    let res = await intentarActualizar(tablaPrincipal)
+    let tablaFinal = tablaPrincipal
+
+    if (!res.ok) {
+      const resAlt = await intentarActualizar(tablaAlterna)
+      if (resAlt.ok) {
+        res = resAlt
+        tablaFinal = tablaAlterna
+      } else if (resAlt.error || !res.error) {
+        res = resAlt
       }
     }
 
-    if (item.origen === 'orden_cerrada') {
+    if (!res.ok) {
+      const detalle = res.error?.message || `Se actualizaron ${res.filas} filas; se esperaba exactamente 1.`
+      console.error('Error al registrar revisión:', {
+        idReal,
+        tablaPrincipal,
+        tablaAlterna,
+        error: res.error,
+        filas: res.filas
+      })
+      alert(`No se pudo guardar la firma de revisión: ${detalle}`)
+      await recargarEnSegundoPlano()
+      return
+    }
+
+    if (tablaFinal === 'ordenes_mantenimiento') {
       setOrdenes((prev) =>
-        prev.map((o) =>
-          String(o.id) === String(idReal)
-            ? { ...o, revisado: true, revisado_supervisor: true, revisado_por: supervisorResponsable, fecha_revision: ahora }
-            : o
-        )
+        prev.map((o) => (String(o.id) === idReal ? { ...o, ...payload } : o))
       )
     } else {
       setReportes((prev) =>
-        prev.map((r) =>
-          String(r.id) === String(idReal)
-            ? { ...r, revisado: true, revisado_supervisor: true, revisado_por: supervisorResponsable, fecha_revision: ahora }
-            : r
-        )
+        prev.map((r) => (String(r.id) === idReal ? { ...r, ...payload } : r))
       )
     }
 
@@ -817,7 +909,8 @@ export default function VistaSupervisor({ usuario, enLinea, onSyncRequest, realt
       {pestanaActiva === 'andon' && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
           {equipos.map((eq) => {
-            const esRojo = eq.estado_actual === 'DETENIDA POR FALLA'
+            const estaDetenida = /detenid|falla|fuera/i.test(eq.estado_actual || '')
+            const esRojo = estaDetenida
             const esAmarillo = eq.estado_actual === 'CON OBSERVACIÓN'
             const esVerde = eq.estado_actual === 'EN MARCHA'
 
