@@ -117,6 +117,8 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
   const [mostrarControlNFC, setMostrarControlNFC] = useState(false)
   const nfcAbortRef = useRef(null)
   const equiposRef = useRef([])
+  const debeLeerNFCRef = useRef(true)
+  const pausadoHastaRef = useRef(0)
 
   // Estado del Ingreso Manual de Emergencia (bloqueado por PIN de supervisor)
   const [mostrarModalManual, setMostrarModalManual] = useState(false)
@@ -154,6 +156,11 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
   useEffect(() => {
     equiposRef.current = equipos
   }, [equipos])
+
+  useEffect(() => {
+    debeLeerNFCRef.current =
+      tab === 'escaner' && !equipoActivo && !mostrarModalManual && !ordenActiva
+  }, [tab, equipoActivo, mostrarModalManual, ordenActiva])
 
   const detenerEscaneoNFC = useCallback(() => {
     if (nfcAbortRef.current) {
@@ -259,10 +266,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
   useEffect(() => {
     cargarCatalogos()
     cargarOrdenes()
-    return () => {
-      detenerEscaneoNFC()
-    }
-  }, [cargarCatalogos, cargarOrdenes, detenerEscaneoNFC])
+  }, [cargarCatalogos, cargarOrdenes])
 
   useEffect(() => {
     if (enLinea) {
@@ -273,7 +277,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
 
   const abrirEquipo = useCallback(
     (equipo, modo, autorizador = null) => {
-      detenerEscaneoNFC()
+      debeLeerNFCRef.current = false
       setMostrarControlNFC(false)
       setAlertaExito('')
       setAlertaError('')
@@ -302,10 +306,11 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
       setSupervisorAutorizador(null)
       setCodigoManualSeleccionado('')
     },
-    [detenerEscaneoNFC]
+    []
   )
 
   const cerrarChecklist = () => {
+    pausadoHastaRef.current = Date.now() + 1500
     setEquipoActivo(null)
     setSupervisorDelReporte(null)
     setRespuestas({})
@@ -330,8 +335,6 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
         return
       }
 
-      detenerEscaneoNFC()
-
       const controller = new AbortController()
       nfcAbortRef.current = controller
 
@@ -351,6 +354,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
 
         ndef.onreading = async (event) => {
           if (nfcAbortRef.current !== controller) return
+          if (!debeLeerNFCRef.current || Date.now() < pausadoHastaRef.current) return
 
           let textoLeido = ''
           const records = event?.message?.records || []
@@ -407,32 +411,17 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
         }
       }
     },
-    [soportaNFC, detenerEscaneoNFC, abrirEquipo]
+    [soportaNFC, abrirEquipo]
   )
 
-  // Escaneo automático al entrar al perfil y pausa en segundo plano en otras vistas o modales
   useEffect(() => {
-    const enPantallaEscaner =
-      tab === 'escaner' && !equipoActivo && !mostrarModalManual && !ordenActiva
-
-    if (enPantallaEscaner && soportaNFC) {
+    if (soportaNFC) {
       iniciarEscaneoNFC()
-    } else {
-      detenerEscaneoNFC()
     }
-
     return () => {
       detenerEscaneoNFC()
     }
-  }, [
-    tab,
-    equipoActivo,
-    mostrarModalManual,
-    ordenActiva,
-    soportaNFC,
-    iniciarEscaneoNFC,
-    detenerEscaneoNFC
-  ])
+  }, [soportaNFC, iniciarEscaneoNFC, detenerEscaneoNFC])
 
   // Manejo del teclado numérico para PIN de Supervisor (Ingreso Manual de Emergencia)
   const presionarDigitoSupervisor = async (digito) => {
@@ -701,6 +690,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
       }
 
       // Cerrar checklist y volver a bloquear el ingreso manual
+      pausadoHastaRef.current = Date.now() + 1500
       setEquipoActivo(null)
       setSupervisorDelReporte(null)
       setRespuestas({})
@@ -1176,7 +1166,6 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
         <button
           type="button"
           onClick={() => {
-            detenerEscaneoNFC()
             setTab('ordenes')
             cargarOrdenes()
           }}
@@ -1295,7 +1284,6 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
             <button
               type="button"
               onClick={() => {
-                detenerEscaneoNFC()
                 setPinSupervisor('')
                 setErrorPinSupervisor('')
                 setManualDesbloqueado(false)
