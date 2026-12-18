@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import {
-  Radio,
-  Smartphone,
+  Wifi,
   Lock,
   KeyRound,
   ShieldCheck,
@@ -109,7 +108,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
   const [cargandoCatalogos, setCargandoCatalogos] = useState(true)
   const [cargandoOrdenes, setCargandoOrdenes] = useState(false)
 
-  // Estado del lector Web NFC
+  // Estado del lector Web NFC (permanece siempre activo dentro del perfil)
   const [escaneandoNFC, setEscaneandoNFC] = useState(false)
   const [mensajeNFC, setMensajeNFC] = useState('')
   const [errorNFC, setErrorNFC] = useState('')
@@ -117,8 +116,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
   const [mostrarControlNFC, setMostrarControlNFC] = useState(false)
   const nfcAbortRef = useRef(null)
   const equiposRef = useRef([])
-  const debeLeerNFCRef = useRef(true)
-  const pausadoHastaRef = useRef(0)
+  const equipoActivoRef = useRef(null)
 
   // Estado del Ingreso Manual de Emergencia (bloqueado por PIN de supervisor)
   const [mostrarModalManual, setMostrarModalManual] = useState(false)
@@ -158,9 +156,8 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
   }, [equipos])
 
   useEffect(() => {
-    debeLeerNFCRef.current =
-      tab === 'escaner' && !equipoActivo && !mostrarModalManual && !ordenActiva
-  }, [tab, equipoActivo, mostrarModalManual, ordenActiva])
+    equipoActivoRef.current = equipoActivo
+  }, [equipoActivo])
 
   const detenerEscaneoNFC = useCallback(() => {
     if (nfcAbortRef.current) {
@@ -275,42 +272,39 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
     }
   }, [enLinea, cargarCatalogos, cargarOrdenes])
 
-  const abrirEquipo = useCallback(
-    (equipo, modo, autorizador = null) => {
-      debeLeerNFCRef.current = false
-      setMostrarControlNFC(false)
-      setAlertaExito('')
-      setAlertaError('')
-      setErrorNFC('')
-      setUltimoTextoLeido('')
-      setMensajeNFC('')
+  const abrirEquipo = useCallback((equipo, modo, autorizador = null) => {
+    // No se llama detenerEscaneoNFC() para mantener el control exclusivo del lector en Edge
+    equipoActivoRef.current = equipo
+    setMostrarControlNFC(false)
+    setAlertaExito('')
+    setAlertaError('')
+    setErrorNFC('')
+    setUltimoTextoLeido('')
 
-      const yaDetenida = equipo.estado_actual === 'DETENIDA POR FALLA'
-      setEquipoActivo(equipo)
-      setModoIngreso(modo)
-      setSupervisorDelReporte(modo === 'MANUAL_SUPERVISOR' ? autorizador : null)
-      setTipoRegistro('Checklist Diario')
-      setSubsistema('Sin Anomalías (Equipo OK)')
-      setRespuestas({})
-      setHorasTurno(yaDetenida ? '0' : String(equipo.horas_turno_base ?? 9))
-      setTiempoParadaMin('0')
-      setTiempoReparacionMin('0')
-      setObservaciones('')
-      setFotoBase64(null)
+    const yaDetenida = equipo.estado_actual === 'DETENIDA POR FALLA'
+    setEquipoActivo(equipo)
+    setModoIngreso(modo)
+    setSupervisorDelReporte(modo === 'MANUAL_SUPERVISOR' ? autorizador : null)
+    setTipoRegistro('Checklist Diario')
+    setSubsistema('Sin Anomalías (Equipo OK)')
+    setRespuestas({})
+    setHorasTurno(yaDetenida ? '0' : String(equipo.horas_turno_base ?? 9))
+    setTiempoParadaMin('0')
+    setTiempoReparacionMin('0')
+    setObservaciones('')
+    setFotoBase64(null)
 
-      // Si venía desde autorización manual, cerrar el modal pero conservar bloqueo al salir/enviar
-      setMostrarModalManual(false)
-      setPinSupervisor('')
-      setErrorPinSupervisor('')
-      setManualDesbloqueado(false)
-      setSupervisorAutorizador(null)
-      setCodigoManualSeleccionado('')
-    },
-    []
-  )
+    // Si venía desde autorización manual, cerrar el modal pero conservar bloqueo al salir/enviar
+    setMostrarModalManual(false)
+    setPinSupervisor('')
+    setErrorPinSupervisor('')
+    setManualDesbloqueado(false)
+    setSupervisorAutorizador(null)
+    setCodigoManualSeleccionado('')
+  }, [])
 
   const cerrarChecklist = () => {
-    pausadoHastaRef.current = Date.now() + 1500
+    equipoActivoRef.current = null
     setEquipoActivo(null)
     setSupervisorDelReporte(null)
     setRespuestas({})
@@ -321,7 +315,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
     bloquearAccesoManual()
   }
 
-  // Iniciar lectura Web NFC real (se ejecuta automáticamente y también sirve de respaldo discreto)
+  // Iniciar lectura Web NFC real (se mantiene activa en todo momento dentro de VistaMecanico)
   const iniciarEscaneoNFC = useCallback(
     async ({ limpiarExito = false } = {}) => {
       setErrorNFC('')
@@ -334,6 +328,8 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
         )
         return
       }
+
+      detenerEscaneoNFC()
 
       const controller = new AbortController()
       nfcAbortRef.current = controller
@@ -354,7 +350,6 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
 
         ndef.onreading = async (event) => {
           if (nfcAbortRef.current !== controller) return
-          if (!debeLeerNFCRef.current || Date.now() < pausadoHastaRef.current) return
 
           let textoLeido = ''
           const records = event?.message?.records || []
@@ -388,6 +383,12 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
           )
 
           if (encontrado) {
+            // Si ya está abierta la misma máquina, evitar reiniciar el checklist mientras sigue apoyado
+            const actual = String(equipoActivoRef.current?.codigo_equipo || '')
+              .trim()
+              .toUpperCase()
+            if (actual === codigoExtraido) return
+
             abrirEquipo(encontrado, 'NFC', null)
           } else {
             setUltimoTextoLeido(textoLeido || '(Etiqueta vacía o sin registro de texto)')
@@ -411,9 +412,11 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
         }
       }
     },
-    [soportaNFC, abrirEquipo]
+    [soportaNFC, detenerEscaneoNFC, abrirEquipo]
   )
 
+  // Mantener Web NFC encendido continuamente mientras el mecánico está en este perfil
+  // Solo se detiene al salir de VistaMecanico (por ejemplo al cerrar sesión)
   useEffect(() => {
     if (soportaNFC) {
       iniciarEscaneoNFC()
@@ -690,7 +693,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
       }
 
       // Cerrar checklist y volver a bloquear el ingreso manual
-      pausadoHastaRef.current = Date.now() + 1500
+      equipoActivoRef.current = null
       setEquipoActivo(null)
       setSupervisorDelReporte(null)
       setRespuestas({})
@@ -818,7 +821,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
             >
               {modoIngreso === 'NFC' ? (
                 <>
-                  <Radio className="w-3.5 h-3.5" />
+                  <Wifi className="w-3.5 h-3.5 rotate-90" />
                   INGRESO NFC
                 </>
               ) : (
@@ -1117,7 +1120,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
     )
   }
 
-  // Vista 2: Pantalla principal del mecánico (NFC automático + Emergencia con PIN Supervisor + Órdenes)
+  // Vista 2: Pantalla principal del mecánico (NFC siempre activo + Emergencia con PIN Supervisor + Órdenes)
   return (
     <div className="space-y-5">
       {/* Encabezado del turno */}
@@ -1160,7 +1163,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
               : 'text-slate-300 hover:text-white'
           }`}
         >
-          <Radio className="w-4 h-4" />
+          <Wifi className="w-4 h-4 rotate-90" />
           Escáner NFC
         </button>
         <button
@@ -1207,7 +1210,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
 
       {tab === 'escaner' ? (
         <div className="space-y-4">
-          {/* Tarjeta principal: Lector Web NFC automático */}
+          {/* Tarjeta principal: Lector Web NFC siempre activo */}
           <div className="bg-[#1E293B] border border-cyan-500/40 rounded-2xl p-6 text-center space-y-4">
             <div
               className={`w-16 h-16 rounded-2xl mx-auto flex items-center justify-center border ${
@@ -1216,7 +1219,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
                   : 'bg-cyan-500/15 border-cyan-400/50 text-cyan-300'
               }`}
             >
-              <Smartphone className="w-8 h-8" />
+              <Wifi className="w-8 h-8 rotate-90" />
             </div>
 
             <div>
@@ -1262,7 +1265,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
                     onClick={() => iniciarEscaneoNFC({ limpiarExito: true })}
                     className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-rose-200 hover:text-white underline underline-offset-2"
                   >
-                    <Radio className="w-3.5 h-3.5" />
+                    <Wifi className="w-3.5 h-3.5 rotate-90" />
                     Reactivar lector NFC
                   </button>
                 )}
@@ -1317,7 +1320,7 @@ export default function VistaMecanico({ usuario, enLinea, onSyncRequest }) {
                     disabled={escaneandoNFC}
                     className="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-[11px] text-slate-300 flex items-center gap-1.5 transition"
                   >
-                    <Radio className="w-3 h-3" />
+                    <Wifi className="w-3 h-3 rotate-90" />
                     Iniciar
                   </button>
                   <button
